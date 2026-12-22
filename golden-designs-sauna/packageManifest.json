@@ -1,0 +1,19 @@
+{
+  "packageName": "Golden Designs Sauna (Local)",
+  "author": "chrismartino",
+  "version": "1.0.0",
+  "minimumHEVersion": "2.5.3",
+  "dateReleased": "2026-12-22",
+  "licenseFile": "https://raw.githubusercontent.com/chrismartino/hubitat/main/LICENSE",
+  "documentationLink": "https://github.com/chrismartino/hubitat/tree/main/golden-designs-sauna",
+  "releaseNotes": "First public release",
+  "drivers": [
+    {
+      "id": "974b833c-a3bb-4afa-a85a-9aae8631008d",
+      "name": "Golden Designs Sauna (Tuya 3.5)",
+      "namespace": "chrismartino",
+      "location": "https://raw.githubusercontent.com/chrismartino/hubitat/main/golden-designs-sauna/SaunaDriver.groovy",
+      "required": true
+    }
+  ]
+}

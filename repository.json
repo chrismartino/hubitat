@@ -1,0 +1,12 @@
+{
+  "author": "chrismartino",
+  "gitHubUrl": "https://github.com/chrismartino",
+  "packages": [
+    {
+      "name": "Golden Designs Sauna (Local)",
+      "category": "Control",
+      "location": "https://raw.githubusercontent.com/chrismartino/hubitat/main/golden-designs-sauna/packageManifest.json",
+      "description": "Local (no cloud) control of a Golden Designs sauna's heater and lights over Tuya protocol 3.5."
+    }
+  ]
+}
