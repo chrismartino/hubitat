@@ -35,6 +35,13 @@ Then **Devices → Add Device → Virtual**, type **Golden Designs Sauna (Tuya 3
 
 `healthStatus` should become `online`. The sauna may accept only one local connection, so close Smart Life while testing.
 
+### Already installed it by hand?
+Installing through Package Manager may add a **second** driver with the same name, leaving your device on the old one. Updates would then never reach it. With the heater off:
+1. Open the sauna's device page. In the **Type** list, pick the other "Golden Designs Sauna (Tuya 3.5)" entry, then **Save Device**.
+2. Check your preferences, then **Save Preferences**.
+3. Check that `healthStatus` is `online`.
+4. Under **Drivers Code**, delete the old entry, the one no device uses.
+
 ## Getting the device ID and local key
 Tuya does not show the local key in the Smart Life app or on the device. You fetch it once through a free Tuya developer account.
 
