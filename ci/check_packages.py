@@ -66,7 +66,9 @@ for pkg in (load("repository.json") or {}).get("packages", []):
     with open(os.path.join(folder, "CHANGELOG.md")) as f:
         check(f"## {version}" in f.read(), f"{folder}/CHANGELOG.md: no entry for {version}")
     if changed(folder):
-        check(base_version(mpath) != version, f"{mpath}: code changed, so the version must change")
+        old = base_version(mpath)
+        parts = lambda v: [int(n) for n in re.findall(r"\d+", v)]
+        check(not old or parts(version) > parts(old), f"{mpath}: code changed, so the version must be higher than {old}")
     for item in m.get("drivers", []) + m.get("apps", []):
         ident = item.get("id", "")
         try:
@@ -92,7 +94,7 @@ for path in filter(None, tracked):
         check(path in listed, f"{path}: not listed in repository.json")
     if path == "LICENSE" or not os.path.isfile(path):
         continue
-    check(os.path.basename(path) not in (".env", "devices.json", "tinytuya.json"), f"{path}: must never be committed")
+    check(os.path.basename(path) not in (".env", "devices.json", "tinytuya.json", "tuya-raw.json", "snapshot.json"), f"{path}: must never be committed")
     with open(path, errors="replace") as f:
         check(not re.search(r"\b(192\.168|10\.\d{1,3}|172\.(1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b", f.read()),
               f"{path}: contains a private IP address")

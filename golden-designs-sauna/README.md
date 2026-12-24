@@ -8,7 +8,7 @@ Local control of a Golden Designs sauna's heater and lights over the Tuya 3.5 pr
 ## Tested with
 - One sauna, controller board `JCKZ-01-C-30`, paired with the Smart Life app
 - Hubitat C-8, firmware 2.5.3.149
-- **Fahrenheit.** Celsius has a 65 °C ceiling but has not been tested on a sauna. Set the driver's unit to match what the sauna shows, or the ceiling will be wrong.
+- **Fahrenheit.** Celsius has a 65 °C ceiling but has not been tested on a sauna. You must choose the unit the sauna shows before the driver will start the heater. If you choose the wrong one, the ceiling will be wrong.
 
 Other models may use different data points. See [datapoints.md](datapoints.md).
 
@@ -20,7 +20,7 @@ Other models may use different data points. See [datapoints.md](datapoints.md).
 ## Safety behavior
 - Starting the heater requires the **Allow heater ON commands** preference, which is off by default.
 - The standard Switch `on` command **does nothing**. Only `startHeater` or the sauna's panel starts the heater, so a dashboard, assistant or rule cannot start it by accident.
-- A start is sent once and never retried or replayed. Off is retried.
+- A start is sent once and never retried or replayed. Off is repeated until the sauna confirms it, including after an outage, hub reboot or driver update.
 - The driver turns the heater off at the session limit (default 60 minutes) or above the maximum temperature (150 °F or 65 °C). Preferences can lower these limits but not raise them.
 - Optional: refuse starts while the hub is in chosen modes (for example `Vacation`). Starts at the panel are not affected.
 - The driver can only act while it is connected to the sauna. Keep the panel timer as your backstop.
@@ -31,6 +31,7 @@ With Hubitat Package Manager, use **Install → From a URL** with this package's
 Then **Devices → Add Device → Virtual**, type **Golden Designs Sauna (Tuya 3.5)**, and set:
 - The sauna's IP address (give it a DHCP reservation)
 - The Tuya device ID and local key
+- The temperature unit the sauna shows
 - Leave **Allow heater ON commands** off until you have checked that temperature and lights work.
 
 `healthStatus` should become `online`. The sauna may accept only one local connection, so close Smart Life while testing.
@@ -63,7 +64,7 @@ Tuya does not show the local key in the Smart Life app or on the device. You fet
 
 The local key **changes whenever the sauna is paired again**, for example after a Wi-Fi reset. Run the wizard again and update the preference.
 
-`devices.json` and `tinytuya.json` contain secrets. Never post or commit them.
+`devices.json`, `tinytuya.json`, `tuya-raw.json` and `snapshot.json` can contain secrets. Never post or commit them.
 
 ## Sharing with voice assistants
 Share only **Sauna Temperature**, **Sauna Heater** and the lights. Do not share the main sauna device. "Turn off the sauna heater" works; turning it on is ignored.
