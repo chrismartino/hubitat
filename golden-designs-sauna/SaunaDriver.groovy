@@ -7,7 +7,7 @@
  * endorsed by Golden Designs or Tuya, and it is no substitute for the sauna's own safety cutoffs.
  * Tested on one sauna only (JCKZ-01-C-30 controller, Fahrenheit).
  *
- * Version 1.0.0
+ * Version 1.0.1
  *
  * Golden Designs Sauna (Tuya protocol 3.5), local control, no cloud.
  *
@@ -25,9 +25,10 @@
  *  - Heater ON is refused unless the "Allow heater ON" preference is enabled.
  *  - Heater ON is sent exactly once per command: never retried, never queued, never sent on
  *    reconnect, hub reboot, preference save or driver update.
- *  - Heater OFF is always allowed, is retried, and survives reconnects.
- *  - Setpoints above the max temperature are rejected (never above 150 F / 65 C, or 60 minutes). The heater is switched off when the
- *    session limit is reached, or if the panel setpoint or the measured temperature exceeds the max.
+ *  - Heater OFF is always allowed, and is retried until the sauna confirms it, across reconnects, reboots and updates.
+ *  - Setpoints above the max temperature are rejected (never above 150 F / 65 C, or 60 minutes). The heater is
+ *    switched off when the session limit is reached, or if the panel setpoint or measured temperature exceeds the max.
+ *  - A one-minute watchdog restarts the connection and these checks if a driver update or an error stopped them.
  *  - The sauna's own timer and high-limit cutoff stay in charge; nothing here bypasses them.
  */
 import groovy.transform.Field
@@ -66,11 +67,11 @@ metadata {
         input name: "protocolVersion", type: "enum", title: "Protocol version", options: ["3.5"], defaultValue: "3.5", description: "Only 3.5 is implemented"
         input name: "maxTemp", type: "number", title: "Maximum temperature allowed (blank = the ceiling; cannot exceed 150 °F or 65 °C)"
         input name: "maxSessionMinutes", type: "number", title: "Maximum session length (minutes, cannot exceed 60)", defaultValue: 60
-        input name: "tempUnit", type: "enum", title: "Temperature unit shown by the sauna", options: ["F", "C"], defaultValue: "F"
+        input name: "tempUnit", type: "enum", title: "Temperature unit shown by the sauna (required before the heater can be started)", options: ["F", "C"], required: true
         input name: "exposeAssistantDevices", type: "bool", title: "Create the \"Sauna Temperature\" sensor and the off-only \"Sauna Heater\" switch for voice assistants and other apps (Alexa, Google Home, HomeKit...). Never share the main Sauna device itself: it carries the heater switch.", defaultValue: true
         input name: "blockedModes", type: "text", title: "Refuse heater ON commands while the hub is in these modes (comma-separated mode names, e.g. Vacation). Does not affect the sauna's own panel.", required: false
         input name: "allowHeaterOn", type: "bool", title: "Allow heater ON commands (leave OFF until you are ready to test)", defaultValue: false
-        input name: "pollSeconds", type: "number", title: "Poll / keep-alive interval (seconds)", defaultValue: 15
+        input name: "pollSeconds", type: "number", title: "Poll / keep-alive interval (10 to 60 seconds)", defaultValue: 15
         input name: "logEnable", type: "bool", title: "Debug logging", defaultValue: false
     }
 }
@@ -79,10 +80,14 @@ metadata {
 // Preferences can lower these limits but never raise them. 150 F is 65.6 C, rounded down to 65.
 private int tempLimit() {
     int cap = (tempUnit == "C") ? 65 : 150
-    return maxTemp ? Math.min(maxTemp as int, cap) : cap
+    return Math.min(intPref(maxTemp, cap), cap)
 }
-private int sessionLimit() {
-    return maxSessionMinutes ? Math.min(maxSessionMinutes as int, 60) : 60
+private int sessionLimit() { return Math.min(intPref(maxSessionMinutes, 60), 60) }
+private int pollInterval() { return Math.max(10, Math.min(intPref(pollSeconds, 15), 60)) }
+// Only a blank preference falls back to the default; 0 is a real (very low) limit.
+private int intPref(v, int dflt) {
+    String t = "${v == null ? '' : v}".trim()
+    return t ? new BigDecimal(t).intValue() : dflt
 }
 
 // ---------- byte helpers ----------
@@ -98,7 +103,10 @@ private byte[] u32(long v) {
 }
 private byte[] randomBytes(int n) {
     byte[] b = new byte[n]
-    try { new java.security.SecureRandom().nextBytes(b) } catch (Throwable t) { new Random().nextBytes(b) }
+    try { new java.security.SecureRandom().nextBytes(b) } catch (Throwable t) {
+        log.warn "SecureRandom is unavailable, using a weaker random source: ${t.message}"
+        new Random().nextBytes(b)
+    }
     return b
 }
 private byte[] slice(byte[] b, int from, int to) {
@@ -246,10 +254,16 @@ def selfTest() {
 // =====================================================================================
 def installed() { log.info "installed"; }
 
+def uninstalled() {
+    unschedule()
+    closeSocketQuietly()
+}
+
 def updated() {
     log.info "preferences saved"
-    ensureChildren()
-    sendEvent(name: "sessionLimitMinutes", value: sessionLimit())
+    List modes = (location.modes ?: []).collect { "${it.name}".toString().toLowerCase() }
+    List unknown = modes ? blockedModeList().findAll { !modes.contains(it.toLowerCase()) } : []
+    if (unknown) raise("Blocked modes not found on this hub, so they block nothing: ${unknown.join(', ')}")
     // NOTE: reconnecting never sends any command. Heater ON is never sent from here.
     initialize()
 }
@@ -260,15 +274,41 @@ def initialize() {
     closeSocketQuietly()
     rtSet("stage", "idle")
     rtSet("retry", 0)
+    // Saved copies outlive a reboot or driver update, which wipe the values in memory.
+    if (state.heaterOnAt && !rtGet("heaterOnAt")) rtSet("heaterOnAt", state.heaterOnAt)
+    if (state.pendingOff) rtSet("pendingOff", true)
     ensureChildren()
-    refreshBlockState()
-    runEvery1Minute("refreshBlockState")       // independent of the sauna connection, so a mode change always shows up
+    updateBlockState()
+    runEvery1Minute("refreshBlockState")
     sendEvent(name: "sessionLimitMinutes", value: sessionLimit())
     if ((protocolVersion ?: "3.5") != "3.5") { log.error "Only protocol 3.5 is implemented"; return }
-    if (!ip || !devId || !localKey) { log.error "Set IP, device ID and local key in preferences"; return }
+    if (!configured()) {
+        log.error "Set the IP address, device ID and local key (exactly 16 characters) in preferences"
+        sendEvent(name: "healthStatus", value: "offline")
+        return
+    }
     runIn(2, "connectDevice")
-    // If the heater is already known to be on, keep enforcing the session limit across reboots.
-    if (state.heaterOnAt) { rtSet("heaterOnAt", state.heaterOnAt); runIn(20, "sessionCheck") }
+    if (rtGet("heaterOnAt")) runIn(20, "sessionCheck")     // keep enforcing the session limit
+    if (rtGet("pendingOff")) runIn(30, "attemptOff")
+}
+
+private boolean configured() { return ip && devId && localKey && localKey.getBytes("UTF-8").length == 16 }
+
+// A driver update wipes the values in memory without calling initialize(). Returns true if that had happened.
+private boolean restartIfWiped() {
+    if (rtGet("stage") != null) return false
+    log.warn "driver was updated or restarted: reconnecting"
+    initialize()
+    return true
+}
+
+// Runs every minute whatever the connection is doing. The name is kept from 1.0.0, so that version's schedule
+// also restarts the driver right after updating.
+def refreshBlockState() {
+    if (restartIfWiped()) return
+    updateBlockState()
+    if (rtGet("heaterOnAt")) runIn(1, "sessionCheck")
+    if (rtGet("stage") == "ready" && now() - lastRx() > pollInterval() * 4000L) disconnect("polling had stopped")
 }
 
 def reconnect() { initialize() }
@@ -294,12 +334,15 @@ def startHeater() {
     }
     String bm = blockedModeNow()
     if (bm) { raise("Heater ON refused: the hub is in '${bm}' mode, which is blocked in the driver preferences"); return }
+    if (!tempUnit) { raise("Heater ON refused: choose the sauna's temperature unit in preferences"); return }
+    if (rtGet("pendingOff")) { raise("Heater ON refused: a heater OFF is still waiting to be confirmed"); return }
     if (rtGet("stage") != "ready") { raise("Heater ON refused: sauna is not connected (${rtGet("stage")})"); return }
     def sp = dpsMap().get("107")
     if (sp == null) { raise("Heater ON refused: target temperature not known yet"); return }
     int limit = tempLimit()
     if ((sp as int) > limit) { raise("Heater ON refused: panel setpoint ${sp} is above the maximum ${limit}"); return }
-    rtSet("pendingOff", false)
+    def temp = dpsMap().get("108")
+    if (temp != null && (temp as int) > limit) { raise("Heater ON refused: measured temperature ${temp} is above the maximum ${limit}"); return }
     rtSet("lastOnCmdAt", now())
     log.warn "HEATER ON command sent (single attempt, never retried)"
     sendDps(["101": true])
@@ -309,6 +352,7 @@ def off() { turnOffHeater("off command") }
 
 def setHeatingSetpoint(temperature) {
     if (temperature == null) { raise("Setpoint refused: no value"); return }
+    if (!tempUnit) { raise("Setpoint refused: choose the sauna's temperature unit in preferences"); return }
     int t
     try { t = Math.round(temperature as BigDecimal) as int } catch (Throwable e) { raise("Setpoint refused: '${temperature}' is not a number"); return }
     int limit = tempLimit()
@@ -320,9 +364,8 @@ def setHeatingSetpoint(temperature) {
     runIn(3, "queryStatus")
 }
 
-// Panel timer (DP 105). The panel only accepts a new timer while the heater is on. Writing DP 105 had not been
-// tried on the real device when this was added; the timer can only shorten or
-// lengthen the panel's own countdown, it never starts the heater, and it is capped at the session maximum.
+// Panel timer (DP 105). The panel only accepts a new timer while the heater is on. It never starts the
+// heater. It is capped at the time left in the session, so the panel's countdown stays a backstop for the limit.
 def setSessionTimer(minutes) {
     if (minutes == null) { raise("Timer refused: no value"); return }
     int m
@@ -332,13 +375,15 @@ def setSessionTimer(minutes) {
     if (m > limit) { raise("Timer ${m} refused: above the maximum session length ${limit}"); return }
     if (rtGet("stage") != "ready") { raise("Timer refused: sauna is not connected (${rtGet("stage")})"); return }
     if (dpsMap().get("101") != true) { raise("Timer refused: the heater is not on"); return }
+    int left = limit - (rtGet("heaterOnAt") ? (now() - (rtGet("heaterOnAt") as long)).intdiv(60000) as int : 0)
+    if (left < 5) { raise("Timer refused: less than 5 minutes left in the session"); return }
+    if (m > left) { log.info "timer shortened from ${m} to the ${left} min left in the session"; m = left }
     log.info "setting panel timer to ${m} min"
     sendDps(["105": m])
     runIn(3, "queryStatus")
 }
 
-// Overhead light color (DP 111). Only the ten names observed on the device are accepted. Writing DP 111 had not
-// been tried on the real device when this was added. It never touches the heater.
+// Overhead light color (DP 111). Only the ten names observed on the device are accepted.
 @Field static final List LIGHT_COLORS = ["Red", "Orange", "Pink", "Scroll", "White", "Purple", "Blue", "Cyan", "Green", "Yellow"]
 
 def setLightColor(color) {
@@ -391,54 +436,68 @@ private void setLight(cd, boolean v) {
 }
 
 // =====================================================================================
-//  Heater OFF (safety path): always allowed, retried, survives reconnects
+//  Heater OFF (safety path): always allowed, repeated until confirmed, survives reconnects, reboots and updates
 // =====================================================================================
 def turnOffHeater(String why) {
     log.warn "Heater OFF requested: ${why}"
+    restartIfWiped()
     rtSet("pendingOff", true)
+    state.pendingOff = true
     rtSet("offAttempts", 0)
-    rtSet("offReason", why)
+    rtSet("offSentAt", null)
+    rtSet("offRequestedAt", now())
+    rtSet("offWarned", false)
+    if (rtGet("stage") == "idle") runIn(1, "connectDevice")     // do not wait out a long reconnect delay
     attemptOff()
 }
 
 def attemptOff() {
+    if (restartIfWiped()) return
     if (!rtGet("pendingOff")) return
-    if ((rtGet("offAttempts") ?: 0) >= 6) {
-        rtSet("pendingOff", false)
-        raise("FAILED TO CONFIRM HEATER OFF after repeated attempts. Turn it off at the sauna panel.")
+    if (rtGet("stage") != "ready") {
+        // Not connected: OFF stays pending and onReady() sends it.
+        runIn(30, "attemptOff")
+        if (!rtGet("offRequestedAt")) rtSet("offRequestedAt", now())
+        if (!rtGet("offWarned") && now() - (rtGet("offRequestedAt") as long) >= 60000L) {
+            rtSet("offWarned", true)
+            raise("HEATER OFF NOT SENT YET: the sauna is not connected. Still trying. Turn it off at the sauna panel.")
+        }
         return
     }
-    if (rtGet("stage") == "ready") {
-        rtSet("offAttempts", (rtGet("offAttempts") ?: 0) + 1)
-        sendDps(["101": false])
-        runIn(2, "queryStatus")
-        runIn(6, "offCheck")
-    } else {
-        // not connected: keep the OFF pending, it is sent as soon as the connection is ready
-        rtSet("offAttempts", (rtGet("offAttempts") ?: 0) + 1)
-        runIn(10, "attemptOff")
-    }
+    int n = (rtGet("offAttempts") ?: 0) as int
+    // The sauna often leaves unchanged values out of its replies, so an already-off heater may never be reported again.
+    if (n >= 3 && dpsMap().get("101") == false) { offConfirmed("still reported off after ${n} attempts"); return }
+    rtSet("offAttempts", n + 1)
+    runIn(n < 6 ? 6 : 30, "attemptOff")
+    runIn(2, "queryStatus")
+    if (n == 6) raise("FAILED TO CONFIRM HEATER OFF after repeated attempts. Still trying. Turn it off at the sauna panel.")
+    rtSet("offSentAt", now())
+    sendDps(["101": false])
 }
 
-def offCheck() {
-    if (!rtGet("pendingOff")) return
-    if (dpsMap().get("101") == false) {
-        rtSet("pendingOff", false)
-        log.info "heater OFF confirmed"
-    } else {
-        attemptOff()
-    }
+private void offConfirmed(String how) {
+    rtSet("pendingOff", false)
+    state.remove("pendingOff")
+    unschedule("attemptOff")
+    log.info "heater OFF confirmed (${how})"
 }
 
 // =====================================================================================
 //  Session limit and temperature caps (only runs while the heater is on)
 // =====================================================================================
 def sessionCheck() {
+    if (restartIfWiped()) return
     def h = dpsMap().get("101")
     if (h == false) { clearHeaterClock(); return }                      // confirmed off
     if (h == null && !rtGet("heaterOnAt")) return                        // unknown and no clock: nothing to enforce yet
-    if (!rtGet("heaterOnAt")) setHeaterClock(now())                      // unknown state with a saved clock keeps enforcing (e.g. right after a hub reboot)
-    long mins = (now() - (rtGet("heaterOnAt") as long)).intdiv(60000)
+    runIn(20, "sessionCheck")                                            // first, so that an error below cannot stop the checks
+    if (!rtGet("heaterOnAt")) setHeaterClock(now())
+    long ms = now() - (rtGet("heaterOnAt") as long)
+    if (ms < -60000L) {
+        if (!rtGet("pendingOff")) turnOffHeater("the hub clock moved back, so the session length is unknown")
+        return
+    }
+    long mins = Math.max(0L, ms).intdiv(60000)
     sendEvent(name: "sessionElapsedMinutes", value: mins)
     int limitMin = sessionLimit()
     int limitTemp = tempLimit()
@@ -449,7 +508,6 @@ def sessionCheck() {
     } else if (dpsMap().get("108") != null && (dpsMap().get("108") as int) > limitTemp) {
         if (!rtGet("pendingOff")) turnOffHeater("measured temperature ${dpsMap().get('108')} above max ${limitTemp}")
     }
-    runIn(20, "sessionCheck")
 }
 
 // =====================================================================================
@@ -457,12 +515,14 @@ def sessionCheck() {
 // =====================================================================================
 def connectDevice() {
     if (rtGet("stage") == "ready" || rtGet("stage") == "connecting" || rtGet("stage") == "negotiating") return
+    if (!configured()) return
     rtSet("stage", "connecting")
+    runIn(20, "negotiationTimeout")
     sendEvent(name: "healthStatus", value: "connecting")
-    RXBUF.put("${device.id}", "")
-    SESS.remove("${device.id}:sk")
-    RT.put("${device.id}:seq", new java.util.concurrent.atomic.AtomicInteger(0))
-    RT.put("${device.id}:lastRx", now())
+    RXBUF.remove(mk("rx"))
+    SESS.remove(mk("sk"))
+    RT.put(mk("seq"), new java.util.concurrent.atomic.AtomicInteger(0))
+    RT.put(mk("lastRx"), now())
     rtSet("rxFail", 0)
     try {
         interfaces.rawSocket.connect([byteInterface: true, readDelay: 150], ip, 6668)
@@ -473,9 +533,9 @@ def connectDevice() {
     }
     rtSet("stage", "negotiating")
     byte[] ln = randomBytes(16)
-    SESS.put("${device.id}:ln", bytesToHex(ln))
-    sendFrame(3, ln, localKey.getBytes("UTF-8"))
+    SESS.put(mk("ln"), bytesToHex(ln))
     runIn(10, "negotiationTimeout")
+    sendFrame(3, ln, localKey.getBytes("UTF-8"))
 }
 
 def negotiationTimeout() {
@@ -488,11 +548,12 @@ def disconnect(String why) {
     unschedule("negotiationTimeout")
     rtSet("stage", "idle")
     closeSocketQuietly()
-    SESS.remove("${device.id}:sk")
+    SESS.remove(mk("sk"))
     if (device.currentValue("healthStatus") != "offline") sendEvent(name: "healthStatus", value: "offline")
     int n = (rtGet("retry") ?: 0) as int
     int delay = (n == 0) ? 2 : 10 * (1 << ((n - 1) > 5 ? 5 : (n - 1)))
     if (delay > 300) delay = 300
+    if (delay > 15 && (rtGet("pendingOff") || rtGet("heaterOnAt"))) delay = 15     // heater may be on: get back quickly
     // a write that was in flight when the connection died may be replayed once after reconnect
     if (rtGet("lastWriteAt") && (now() - (rtGet("lastWriteAt") as long)) < 6000) rtSet("replayWrite", true)
     rtSet("retry", n + 1)
@@ -506,7 +567,7 @@ private void closeSocketQuietly() {
 
 def socketStatus(String status) {
     dbg "socketStatus: ${status}"
-    if (rtGet("stage") == "idle") return
+    if (rtGet("stage") == null || rtGet("stage") == "idle") return
     if (status?.toLowerCase()?.contains("error") || status?.toLowerCase()?.contains("closed")) {
         disconnect("socket: ${status}")
     }
@@ -516,54 +577,56 @@ def socketStatus(String status) {
 // commands sent to the driver (app, voice assistants, automations). A start at the sauna's own panel is not affected.
 private String blockedModeNow() {
     String cur = "${location.mode}"
-    List names = ("${blockedModes ?: ''}").split(",").collect { it.trim() }.findAll { it }
-    return names.any { it.equalsIgnoreCase(cur) } ? cur : ""
+    return blockedModeList().any { it.equalsIgnoreCase(cur) } ? cur : ""
+}
+private List blockedModeList() {
+    return ("${blockedModes ?: ''}").split(",").collect { it.trim() }.findAll { it }
 }
 
 // Hubitat does not store an empty string as an attribute value, so "none" means starting is allowed.
-private void refreshBlockState() {
+private void updateBlockState() {
     String b = blockedModeNow() ?: "none"
     if ("${device.currentValue("startBlocked")}" != b) sendEvent(name: "startBlocked", value: b)
 }
 
 def tick() {
-    refreshBlockState()
+    if (restartIfWiped()) return
+    updateBlockState()
     if (rtGet("stage") != "ready") return
-    long pollMs = ((pollSeconds ?: 15) as long) * 1000L
-    if (now() - lastRx() > pollMs * 3) {
-        disconnect("no data from sauna for ${(pollMs * 3).intdiv(1000)}s")
+    int poll = pollInterval()
+    if (now() - lastRx() > poll * 3000L) {
+        disconnect("no data from sauna for ${poll * 3}s")
         return
     }
-    RT.put("${device.id}:tickAt", now())
+    runIn(poll, "tick")          // first, so that an error below cannot stop the polling
+    runIn(5, "replyCheck")
+    RT.put(mk("tickAt"), now())
     sendHeartbeat()
     queryStatus()
-    runIn(5, "replyCheck")
-    runIn((pollSeconds ?: 15) as int, "tick")
 }
 
 // the sauna answers every heartbeat within a second; if it did not, the connection is dead
 def replyCheck() {
     if (rtGet("stage") != "ready") return
-    if (lastRx() < ((RT.get("${device.id}:tickAt") ?: 0) as long)) disconnect("no reply to heartbeat within 5s")
+    if (lastRx() < ((RT.get(mk("tickAt")) ?: 0) as long)) disconnect("no reply to heartbeat within 5s")
 }
 
 private void onReady() {
     unschedule("negotiationTimeout")
     rtSet("stage", "ready")
     rtSet("retry", 0)
-    RT.put("${device.id}:lastRx", now())
+    RT.put(mk("lastRx"), now())
     log.info "connected and authenticated (protocol 3.5)"
     sendEvent(name: "healthStatus", value: "online")
+    runIn(pollInterval(), "tick")
+    if (rtGet("pendingOff")) { rtSet("offAttempts", 0); runIn(1, "attemptOff") }   // only OFF may be resumed, never ON
     queryStatus()
-    runIn((pollSeconds ?: 15) as int, "tick")
-    if (rtGet("pendingOff")) runIn(1, "attemptOff")   // only OFF may be resumed, never ON
     if (rtGet("replayWrite") && rtGet("lastWriteDps") && rtGet("lastWriteAt") && (now() - (rtGet("lastWriteAt") as long)) < 25000) {
         Map w = [:]
         rtGet("lastWriteDps").each { k, v -> w["${k}"] = v }
         log.info "replaying one write that was lost with the dropped connection: ${w}"
         rtSet("replayWrite", false)
-        rtSet("lastWriteAt", null)
-        sendDps(w)
+        sendDps(w, false)
     }
     rtSet("replayWrite", false)
 }
@@ -571,27 +634,40 @@ private void onReady() {
 // =====================================================================================
 //  Protocol: framing, send, receive
 // =====================================================================================
-private Object rtGet(String k) { return RT.get("${device.id}:${k}") }
+private Object rtGet(String k) { return RT.get(mk(k)) }
 private void rtSet(String k, Object v) {
-    if (v == null) RT.remove("${device.id}:${k}") else RT.put("${device.id}:${k}", v)
+    if (v == null) RT.remove(mk(k)) else RT.put(mk(k), v)
 }
 private Map dpsMap() {
-    String k = "${device.id}:dps"
+    String k = mk("dps")
     RT.putIfAbsent(k, new java.util.concurrent.ConcurrentHashMap())
     return (Map) RT.get(k)
 }
+// Every key is a String. "${...}" alone is a GString, which a map treats as a different key from the same String.
+private String mk(String k) { return "${device.id}:${k}" }
 private void setHeaterClock(long t) { rtSet("heaterOnAt", t); state.heaterOnAt = t }   // state copy only for reboot survival
 private void clearHeaterClock() { rtSet("heaterOnAt", null); state.remove("heaterOnAt") }
 
-private long lastRx() { return ((RT.get("${device.id}:lastRx") ?: 0) as long) }
+private long lastRx() { return ((RT.get(mk("lastRx")) ?: 0) as long) }
 
 private int nextSeq() {
-    String k = "${device.id}:seq"
+    String k = mk("seq")
     RT.putIfAbsent(k, new java.util.concurrent.atomic.AtomicInteger(0))
     return RT.get(k).incrementAndGet()
 }
 
-private void sendFrame(int cmd, byte[] payload, byte[] key) {
+// A send that fails drops the connection and is not repeated here. Returns false if it failed.
+private boolean sendFrame(int cmd, byte[] payload, byte[] key) {
+    try {
+        writeFrame(cmd, payload, key)
+        return true
+    } catch (Throwable t) {
+        disconnect("send failed: ${t.message}")
+        return false
+    }
+}
+
+private void writeFrame(int cmd, byte[] payload, byte[] key) {
     int seq = nextSeq()
     byte[] iv = randomBytes(12)
     int len = payload.length + 12 + 16
@@ -603,7 +679,7 @@ private void sendFrame(int cmd, byte[] payload, byte[] key) {
 }
 
 private byte[] sessionKey() {
-    String h = SESS.get("${device.id}:sk")
+    String h = SESS.get(mk("sk"))
     return h ? hexToBytes(h) : null
 }
 
@@ -625,11 +701,11 @@ private void sendHeartbeat() {
 }
 
 // CONTROL_NEW (0x0d): "3.5" + 12 zero bytes + JSON {"protocol":5,"t":..,"data":{"dps":{...}}}
-private void sendDps(Map dps) {
+private void sendDps(Map dps, boolean remember = true) {
     // remember lights/setpoint writes so one can be replayed after a dropped connection.
     // Anything touching the heater power (DP 101) is never remembered or replayed.
-    if (dps.containsKey("101")) { rtSet("lastWriteDps", null); rtSet("lastWriteAt", null)}
-    else { rtSet("lastWriteDps", dps); rtSet("lastWriteAt", now())}
+    if (!remember || dps.containsKey("101")) { rtSet("lastWriteDps", null); rtSet("lastWriteAt", null) }
+    else { rtSet("lastWriteDps", dps); rtSet("lastWriteAt", now()) }
     String json = groovy.json.JsonOutput.toJson([protocol: 5, t: now().intdiv(1000), data: [dps: dps]])
     byte[] hdr = concat(["3.5".getBytes("UTF-8"), new byte[12]])
     dbg "control: ${json}"
@@ -637,23 +713,27 @@ private void sendDps(Map dps) {
 }
 
 def parse(String hex) {
-    String key = "${device.id}"
-    String buf = (RXBUF.get(key) ?: "") + hex
+    if (!connected()) return
+    String key = mk("rx")
+    String buf = (RXBUF.get(key) ?: "") + hex.toUpperCase()
     while (buf.length() >= 36) {
-        if (!buf.startsWith("00006699")) {
-            log.warn "bad frame prefix, dropping buffer"
-            RXBUF.put(key, "")
-            disconnect("protocol error")
-            return
-        }
+        // The length is not authenticated, so check it before use: nonce + tag at least, and real replies are far below 4 KB.
         long len = Long.parseLong(buf.substring(28, 36), 16)
+        if (!buf.startsWith("00006699") || len < 28 || len > 4096) { protocolError("bad frame header"); return }
         int totalChars = (int) ((18 + len + 4) * 2)
         if (buf.length() < totalChars) break
         byte[] frame = hexToBytes(buf.substring(0, totalChars))
         buf = buf.substring(totalChars)
-        handleFrame(frame, (int) len)
+        RXBUF.put(key, buf)
+        try { handleFrame(frame, (int) len) } catch (Throwable t) { protocolError("frame error: ${t.message}"); return }
+        if (!connected()) { RXBUF.remove(key); return }
     }
     RXBUF.put(key, buf)
+}
+private boolean connected() { return rtGet("stage") == "ready" || rtGet("stage") == "negotiating" }
+private void protocolError(String why) {
+    RXBUF.remove(mk("rx"))
+    disconnect("protocol error: ${why}")
 }
 
 private void handleFrame(byte[] frame, int len) {
@@ -661,24 +741,24 @@ private void handleFrame(byte[] frame, int len) {
     byte[] aad = slice(frame, 4, 18)
     byte[] iv = slice(frame, 18, 30)
     byte[] ctTag = slice(frame, 30, 18 + len)
-    RT.put("${device.id}:lastRx", now())
+    RT.put(mk("lastRx"), now())
 
     if (rtGet("stage") == "negotiating") {
         if (cmd != 4) { dbg "ignoring cmd ${cmd} during negotiation"; return }
         byte[] realKey = localKey.getBytes("UTF-8")
-        byte[] localNonce = hexToBytes(SESS.get("${device.id}:ln"))
+        byte[] localNonce = hexToBytes(SESS.get(mk("ln")))
         byte[] pt
         try { pt = gcmDecrypt(realKey, iv, aad, ctTag) } catch (Throwable t) { disconnect("negotiation decrypt failed (wrong local key?)"); return }
         if (pt.length == 52) pt = slice(pt, 4, 52)
         if (pt.length < 48) { disconnect("negotiation reply too short"); return }
         byte[] remoteNonce = slice(pt, 0, 16)
         if (!sameBytes(hmacSha256(realKey, localNonce), slice(pt, 16, 48))) { disconnect("negotiation HMAC mismatch"); return }
-        sendFrame(5, hmacSha256(realKey, remoteNonce), realKey)
+        if (!sendFrame(5, hmacSha256(realKey, remoteNonce), realKey)) return
         byte[] x = new byte[16]
         for (int i = 0; i < 16; i++) x[i] = (byte) (localNonce[i] ^ remoteNonce[i])
         byte[] sk = slice(gcmEncrypt(realKey, slice(localNonce, 0, 12), null, x), 0, 16)
-        SESS.put("${device.id}:sk", bytesToHex(sk))
-        SESS.remove("${device.id}:ln")
+        SESS.put(mk("sk"), bytesToHex(sk))
+        SESS.remove(mk("ln"))
         onReady()
         return
     }
@@ -694,6 +774,7 @@ private void handleFrame(byte[] frame, int len) {
     }
     rtSet("rxFail", 0)
     if (pt.length == 0) return
+    if (cmd == 13) return      // the type we send: a reply to it carries no status we rely on, and this ignores our own frames
     // find the JSON start (skips a return code and/or the "3.5"+12 zero byte header)
     int start = -1
     for (int i = 0; i < pt.length && i < 40; i++) { if (pt[i] == (byte) 0x7B) { start = i; break } }
@@ -734,7 +815,8 @@ private void applyDps(Map dps) {
                     sendEvent(name: "switch", value: "off", descriptionText: "heater is off")
                     getChildDevice("${device.deviceNetworkId}-stop")?.sendEvent(name: "switch", value: "off")
                     clearHeaterClock()
-                    rtSet("pendingOff", false)
+                    // Count this as confirmation only if it can have come after our OFF, not from an older report.
+                    if (rtGet("pendingOff") && rtGet("offSentAt") && (prev == true || now() - (rtGet("offSentAt") as long) >= 1000L)) offConfirmed("reported by the sauna")
                     unschedule("sessionCheck")
                     sendEvent(name: "sessionElapsedMinutes", value: 0)
                     if (changed) log.info "Heater is OFF"
@@ -826,7 +908,7 @@ private String childDp(cd) {
 // =====================================================================================
 private void raise(String msg) {
     log.error msg
-    sendEvent(name: "alert", value: msg)
+    sendEvent(name: "alert", value: msg, isStateChange: true)
 }
 
 private void dbg(String msg) { if (logEnable) log.debug msg }
