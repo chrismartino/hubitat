@@ -22,3 +22,5 @@ Issues and pull requests are welcome, including AI-assisted ones. Please:
 Contributions are accepted under the Apache 2.0 license.
 
 Pull requests are checked automatically. To run the same checks first: `python3 ci/check_packages.py` and `ci/groovy-tests.sh` (needs Docker).
+
+Maintainer release steps are in [RELEASING.md](RELEASING.md).
